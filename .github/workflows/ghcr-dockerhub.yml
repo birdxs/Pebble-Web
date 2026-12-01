@@ -15,8 +15,20 @@ env:
   DOCKERHUB_IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-24.04
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners for each architecture: no QEMU emulation involved.
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            suffix: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            suffix: arm64
     permissions:
       contents: read
       packages: write
@@ -26,17 +38,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Pin BuildKit instead of tracking a moving tag (e.g. master).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: |
-            image=moby/buildkit:master
+            image=moby/buildkit:v0.35.1
             network=host
 
-      - name: Set up QEMU for multi-platform build
-        uses: docker/setup-qemu-action@v3
-
-      # 登录 GHCR
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -44,7 +53,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 登录 Docker Hub
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -52,47 +60,94 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 为 GHCR 生成元数据（标签、标签）
+      # Per-architecture tags (e.g. v1.0.0-amd64). The multi-arch manifest is
+      # assembled later by the merge job.
       - name: Extract metadata for GHCR
         id: meta-ghcr
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest,enable=${{ inputs.image_tag != 'latest' }}
+            type=raw,value=${{ inputs.image_tag }}-${{ matrix.suffix }}
+            type=raw,value=latest-${{ matrix.suffix }},enable=${{ inputs.image_tag != 'latest' }}
           flavor: |
-            latest=true
+            latest=false
 
-      # 为 Docker Hub 生成元数据（仅用于标签，标签与 GHCR 共用）
       - name: Extract metadata for Docker Hub
         id: meta-dockerhub
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ inputs.image_tag }}
-            type=raw,value=latest,enable=${{ inputs.image_tag != 'latest' }}
+            type=raw,value=${{ inputs.image_tag }}-${{ matrix.suffix }}
+            type=raw,value=latest-${{ matrix.suffix }},enable=${{ inputs.image_tag != 'latest' }}
           flavor: |
-            latest=true
+            latest=false
 
-      # 构建并推送多架构镜像到两个注册表
-      # 注意：labels 使用了 meta-ghcr 生成的 labels，它们会嵌入镜像，因此两个仓库都会包含这些元数据
-      - name: Build and push multi-arch images
+      - name: Build and push ${{ matrix.platform }}
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: true
           tags: |
             ${{ steps.meta-ghcr.outputs.tags }}
             ${{ steps.meta-dockerhub.outputs.tags }}
           labels: ${{ steps.meta-ghcr.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.suffix }}
 
-      # ---------- 同步项目摘要到 Docker Hub 仓库描述 ----------
+  merge:
+    name: Merge multi-arch manifests
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKERHUB_REGISTRY }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifest lists
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -eu
+          tags="$IMAGE_TAG"
+          if [ "$IMAGE_TAG" != "latest" ]; then
+            tags="$tags latest"
+          fi
+          for tag in $tags; do
+            for image in "${GHCR_REGISTRY}/${GHCR_IMAGE_NAME}" "${DOCKERHUB_REGISTRY}/${DOCKERHUB_IMAGE_NAME}"; do
+              echo "==> ${image}:${tag}"
+              docker buildx imagetools create -t "${image}:${tag}" \
+                "${image}:${tag}-amd64" \
+                "${image}:${tag}-arm64"
+            done
+          done
+
+  # ---------- 同步项目摘要到 Docker Hub 仓库描述 ----------
+  update-dockerhub-description:
+    name: Update Docker Hub repository description
+    needs: merge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Update Docker Hub repository description
         uses: peter-evans/dockerhub-description@v3
         with:
@@ -100,10 +155,13 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.DOCKERHUB_IMAGE_NAME }}
           readme-filepath: ./README.md
-          # 可选：如果希望将某些 OCI 标签作为描述的一部分，可自定义 short-description
-          # short-description: ${{ steps.meta-ghcr.outputs.labels['org.opencontainers.image.description'] }}
-      # -------------------------------------------------------------
+  # -------------------------------------------------------------
 
+  summary:
+    name: Generate summary
+    needs: merge
+    runs-on: ubuntu-latest
+    steps:
       - name: Generate summary
         run: |
           echo "### Docker Images Built and Pushed Successfully 🎉" >> $GITHUB_STEP_SUMMARY
@@ -116,7 +174,7 @@ jobs:
           echo "- Image: \`${{ env.DOCKERHUB_REGISTRY }}/${{ env.DOCKERHUB_IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Tags: ${{ inputs.image_tag }}${{ inputs.image_tag != 'latest' && ', latest' || '' }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Platforms:** linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
+          echo "**Platforms:** linux/amd64,linux/arm64" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Pull Commands:" >> $GITHUB_STEP_SUMMARY
           echo "**GHCR:**" >> $GITHUB_STEP_SUMMARY
