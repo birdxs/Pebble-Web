@@ -130,8 +130,13 @@ jobs:
           if [ "$IMAGE_TAG" != "latest" ]; then
             tags="$tags latest"
           fi
+          # Registries require lowercase repository names. metadata-action
+          # already lower-cased the names used for the per-arch pushes, so do
+          # the same here instead of reusing the mixed-case repository name.
+          ghcr_image="${GHCR_REGISTRY}/${GHCR_IMAGE_NAME,,}"
+          dockerhub_image="${DOCKERHUB_REGISTRY}/${DOCKERHUB_IMAGE_NAME,,}"
           for tag in $tags; do
-            for image in "${GHCR_REGISTRY}/${GHCR_IMAGE_NAME}" "${DOCKERHUB_REGISTRY}/${DOCKERHUB_IMAGE_NAME}"; do
+            for image in "$ghcr_image" "$dockerhub_image"; do
               echo "==> ${image}:${tag}"
               docker buildx imagetools create -t "${image}:${tag}" \
                 "${image}:${tag}-amd64" \
