@@ -8,6 +8,10 @@ RUN npm run build
 
 # Stage 2: Build Rust backend
 FROM rust:1.91-alpine AS backend
+# Alpine 3.23.0 ships apk-tools 3.0.1, whose trigger execution (execveat on a
+# memfd) breaks under BuildKit's fallback QEMU on emulated platforms.
+# Upgrade apk-tools first; see https://github.com/moby/buildkit/issues/6400
+RUN apk upgrade --no-cache --scripts=no apk-tools
 RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
